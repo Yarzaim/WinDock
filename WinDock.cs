@@ -24,6 +24,10 @@ namespace WinDock
 {
     static class Program
     {
+        // Bump this before each release; auto-update compares it with the
+        // GitHub release tag (for example "v1.0.1").
+        public const string AppVersion = "1.1.0";
+
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
@@ -32,6 +36,7 @@ namespace WinDock
         {
             try { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
             catch { try { SetProcessDPIAware(); } catch { } }
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }   // TLS 1.2 for GitHub/Open-Meteo
 
             bool preview = false;
             string demo = null;
@@ -93,6 +98,9 @@ namespace WinDock
         public bool ShowPrivacy = true;
         public bool ShowLocks = true;
         public string IconFontPath = "materialicons.ttf";   // Google Material Icons font (optional; hand-drawn glyphs are the fallback)
+        public bool AutoUpdate = true;
+        public string UpdateRepo = "";              // OWNER/REPO on GitHub (blank = updates disabled)
+        public int UpdateCheckHours = 6;
 
         static Color ParseColor(string v, Color fallback)
         {
@@ -160,6 +168,9 @@ namespace WinDock
                     case "showeyes": c.ShowEyes = ParseBool(v, c.ShowEyes); break;
                     case "showprivacy": c.ShowPrivacy = ParseBool(v, c.ShowPrivacy); break;
                     case "showlocks": c.ShowLocks = ParseBool(v, c.ShowLocks); break;
+                    case "autoupdate": c.AutoUpdate = ParseBool(v, c.AutoUpdate); break;
+                    case "updaterepo": c.UpdateRepo = v; break;
+                    case "updatecheckhours": int.TryParse(v, out c.UpdateCheckHours); break;
                 }
             }
             if (c.Height < 18) c.Height = 18;
@@ -769,6 +780,8 @@ namespace WinDock
         class ProcSample { public int Pid; public string Name; public long CpuTicks; public long Mem; }
         readonly List<string> forecastLines = new List<string>();
         DateTime nextForecastFetch = DateTime.MinValue;
+        DateTime nextUpdateCheck = DateTime.MinValue;
+        volatile bool updateBusy;
         string forecastPlace = "";
         long widenUntilTicks;
         readonly HashSet<IntPtr> toastHwnds = new HashSet<IntPtr>();
@@ -1443,6 +1456,13 @@ namespace WinDock
                 if (Visible) RaiseTopMost();
                 if (cfg.ShowClipboard && tickCount % 10 == 0) PollClipboard();
                 if (cfg.ShowEyes) UpdateEyeAnimations();
+
+                // auto-update: check GitHub Releases every few hours (and once at start)
+                if (cfg.AutoUpdate && !preview && !updateBusy && DateTime.Now >= nextUpdateCheck)
+                {
+                    nextUpdateCheck = DateTime.Now.AddHours(Math.Max(1, cfg.UpdateCheckHours));
+                    BeginUpdateCheck(false);
+                }
 
                 // hover highlight fade (in/out over a few ticks)
                 if (hoverKey.Length > 0) hoverShownKey = hoverKey;
@@ -2581,6 +2601,176 @@ namespace WinDock
             if (hoverKey != "") { hoverKey = ""; lastSig = null; }
         }
 
+        // ---------- auto-update (GitHub Releases) ----------
+
+        static int[] VerParts(string v)
+        {
+            string s = (v ?? "").Trim();
+            if (s.StartsWith("v") || s.StartsWith("V")) s = s.Substring(1);
+            var parts = s.Split('.');
+            var r = new int[3];
+            for (int i = 0; i < 3; i++)
+            {
+                int n = 0;
+                if (i < parts.Length)
+                {
+                    string digits = "";
+                    foreach (char ch in parts[i]) { if (char.IsDigit(ch)) digits += ch; else break; }
+                    int.TryParse(digits, out n);
+                }
+                r[i] = n;
+            }
+            return r;
+        }
+
+        static int CompareVer(string a, string b)
+        {
+            var x = VerParts(a);
+            var y = VerParts(b);
+            for (int i = 0; i < 3; i++)
+                if (x[i] != y[i]) return x[i] > y[i] ? 1 : -1;
+            return 0;
+        }
+
+        static bool CanWriteNextToExe()
+        {
+            try
+            {
+                string probe = Application.ExecutablePath + ".probe";
+                using (var fs = File.Create(probe)) { fs.WriteByte(0); }
+                File.Delete(probe);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        void ShowInfo(string msg)
+        {
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    MessageBox.Show(this, msg, "WinDock", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                });
+            }
+            catch { }
+        }
+
+        void BeginUpdateCheck(bool manual)
+        {
+            if (updateBusy) return;
+            string repo = (cfg.UpdateRepo ?? "").Trim();
+            if (repo.IndexOf('/') < 1)
+            {
+                if (manual) ShowInfo("Auto-update is not configured.\n\nAdd this line to settings.ini:\n\n    updaterepo=YOURNAME/WinDock");
+                return;
+            }
+            updateBusy = true;
+            var th = new Thread((ThreadStart)delegate { UpdateCheckThread(repo, manual); });
+            th.IsBackground = true;
+            th.SetApartmentState(ApartmentState.MTA);
+            th.Start();
+        }
+
+        void UpdateCheckThread(string repo, bool manual)
+        {
+            try
+            {
+                try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; } catch { }   // TLS 1.2
+                string json = DownloadText("https://api.github.com/repos/" + repo + "/releases/latest");
+                if (string.IsNullOrEmpty(json))
+                {
+                    if (manual) ShowInfo("Could not reach GitHub. Check the connection and that updaterepo is correct.");
+                    return;
+                }
+                string tag = JsonMatch(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+                if (string.IsNullOrEmpty(tag))
+                {
+                    if (manual) ShowInfo("No releases found for " + repo + ".");
+                    return;
+                }
+                if (CompareVer(tag, Program.AppVersion) <= 0)
+                {
+                    if (manual) ShowInfo("WinDock is up to date (v" + Program.AppVersion + ").");
+                    return;
+                }
+                string url = JsonMatch(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+\\.exe)\"");
+                if (string.IsNullOrEmpty(url))
+                {
+                    if (manual) ShowInfo("Release " + tag + " has no WinDock.exe attached. Attach the exe to the release.");
+                    MediaWatcher.Log("update: release " + tag + " has no exe asset");
+                    return;
+                }
+                if (!CanWriteNextToExe())
+                {
+                    if (manual) ShowInfo("Cannot update: the WinDock folder is not writable.\nMove WinDock to a folder you own (e.g. C:\\WinDock).");
+                    MediaWatcher.Log("update: install folder is not writable, skipped");
+                    return;
+                }
+
+                string tempDir = Path.Combine(Path.GetTempPath(), "WinDockUpdate");
+                Directory.CreateDirectory(tempDir);
+                string newExe = Path.Combine(tempDir, "WinDock.exe");
+                string self = Application.ExecutablePath;
+                try
+                {
+                    if (File.Exists(newExe)) File.Delete(newExe);
+                    using (var wc = new WebClient())
+                    {
+                        wc.Headers[HttpRequestHeader.UserAgent] = "WinDock/" + Program.AppVersion;
+                        wc.DownloadFile(url, newExe);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MediaWatcher.Log("update download failed: " + ex.Message);
+                    if (manual) ShowInfo("Download failed: " + ex.Message);
+                    return;
+                }
+                if (!File.Exists(newExe) || new FileInfo(newExe).Length < 20000)
+                {
+                    MediaWatcher.Log("update: downloaded file looks invalid");
+                    if (manual) ShowInfo("The downloaded update looks invalid. Try again later.");
+                    return;
+                }
+
+                // A tiny cmd script waits for this process to exit, swaps the exe
+                // and relaunches it. The app is portable, so this never needs admin.
+                string script = Path.Combine(tempDir, "update.cmd");
+                string exeName = Path.GetFileName(self);
+                string batch =
+                    "@echo off\r\n" +
+                    "timeout /t 2 /nobreak >nul\r\n" +
+                    "taskkill /f /im " + exeName + " >nul 2>&1\r\n" +
+                    "timeout /t 1 /nobreak >nul\r\n" +
+                    "for /l %%i in (1,1,20) do (\r\n" +
+                    "  copy /y \"" + newExe + "\" \"" + self + "\" >nul 2>&1 && goto done\r\n" +
+                    "  timeout /t 1 /nobreak >nul\r\n" +
+                    ")\r\n" +
+                    ":done\r\n" +
+                    "start \"\" \"" + self + "\"\r\n" +
+                    "timeout /t 3 /nobreak >nul\r\n" +
+                    "del \"" + newExe + "\" >nul 2>&1\r\n" +
+                    "(goto) 2>nul & del \"%~f0\"\r\n";
+                File.WriteAllText(script, batch, Encoding.Default);
+
+                MediaWatcher.Log("update: installing " + tag + " (from v" + Program.AppVersion + ")");
+                var psi = new ProcessStartInfo("cmd.exe", "/c \"" + script + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.WorkingDirectory = tempDir;
+                Process.Start(psi);
+
+                try { BeginInvoke((MethodInvoker)delegate { UserExit = true; Close(); }); } catch { }
+            }
+            catch (Exception ex)
+            {
+                MediaWatcher.Log("update check failed: " + ex.Message);
+                if (manual) ShowInfo("Update check failed: " + ex.Message);
+            }
+            finally { updateBusy = false; }
+        }
+
         static void PressLockKeys()
         {
             try
@@ -2979,6 +3169,7 @@ namespace WinDock
             {
                 RunExe("notepad.exe", "\"" + Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.ini") + "\"");
             }));
+            cms.Items.Add(MenuCmd("Check for Updates", delegate { BeginUpdateCheck(true); }));
             cms.Items.Add(MenuCmd("Restart Bar", delegate { Close(); }));
             cms.Items.Add(MenuCmd("Exit Bar", delegate { UserExit = true; Close(); }));
 
@@ -3450,3 +3641,5 @@ namespace WinDock
 
     }
 }
+
+

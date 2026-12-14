@@ -97,6 +97,25 @@ Edit `settings.ini` and restart (logo menu â†’ **Restart Bar**).
 | `showprivacy` | `1` | Mic-in-use privacy dot |
 | `showscreenshot` | `0` | Screenshot button (opens Snipping Tool) |
 | `pollms` | `1000` | Poll interval in milliseconds |
+| `autoupdate` | `1` | Check GitHub Releases and update automatically |
+| `updaterepo` | *(blank)* | Your repo as `OWNER/WinDock` (blank = disabled) |
+| `updatecheckhours` | `6` | Hours between update checks |
+
+## Auto-updates
+
+WinDock can update itself from your GitHub Releases:
+
+1. Set `updaterepo=YOURNAME/WinDock` in `settings.ini`.
+2. Publish a release:
+   - Bump `AppVersion` in `WinDock.cs` (for example `"1.0.0"` → `"1.0.1"`).
+   - Run `build.ps1`.
+   - GitHub → **Releases** → new release, tag `v1.0.1`, attach `WinDock.exe`.
+3. Every install checks within 6 hours (and at startup): it downloads the new
+   `WinDock.exe`, swaps it in, and restarts the bar automatically.
+
+Updates are silent, need no admin rights, and only work when WinDock lives in a
+writable folder (e.g. `C:\WinDock`, not `Program Files`). The logo menu's
+**Check for Updates** triggers a check on demand.
 
 ## Notes
 
